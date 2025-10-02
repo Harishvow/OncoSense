@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OncoSense - Cancer Patient Registration</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+    .container {
+      background: white;
+      border-radius: 20px;
+      padding: 30px;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+      width: 100%;
+      max-width: 600px;
+    }
+    h1 {
+      color: #667eea;
+      text-align: center;
+      margin-bottom: 20px;
+    }
+    label {
+      font-weight: 600;
+      display: block;
+      margin-top: 15px;
+      color: #333;
+    }
+    input {
+      width: 100%;
+      padding: 12px;
+      margin-top: 5px;
+      border: 2px solid #ddd;
+      border-radius: 8px;
+    }
+    .file-upload {
+      margin-top: 10px;
+    }
+    button {
+      width: 100%;
+      padding: 15px;
+      margin-top: 20px;
+      background: linear-gradient(135deg, #667eea, #764ba2);
+      border: none;
+      border-radius: 8px;
+      color: white;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .response {
+      margin-top: 15px;
+      padding: 10px;
+      border-radius: 8px;
+      display: none;
+    }
+    .success { background: #d4edda; color: #155724; }
+    .error { background: #f8d7da; color: #721c24; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Cancer Patient Registration</h1>
+    <form id="cancerForm" enctype="multipart/form-data">
+      <label>Hospital ID</label>
+      <input type="text" name="hospital_id" required>
+
+      <label>Emergency Contact Number</label>
+      <input type="tel" name="emergency_contact" required>
+
+      <label>Upload Medical Records</label>
+      <input type="file" name="medical_records" required class="file-upload">
+
+      <button type="submit">Submit Registration</button>
+    </form>
+
+    <div id="response" class="response"></div>
+  </div>
+
+  <script>
+    const form = document.getElementById('cancerForm');
+    const responseBox = document.getElementById('response');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const formData = new FormData(form);
+
+      try {
+        const response = await fetch('http://localhost:8000/cancer-patient-input/', {
+          method: 'POST',
+          body: formData
+        });
+
+        const data = await response.json();
+        if (response.ok) {
+          responseBox.className = 'response success';
+          responseBox.style.display = 'block';
+          responseBox.innerHTML = `<strong>Success!</strong><br>
+            Hospital ID: ${data.hospital_id}<br>
+            Emergency Contact: ${data.emergency_contact}<br>
+            File Uploaded: ${data.uploaded_file}`;
+        } else {
+          throw new Error(data.detail || "Submission failed");
+        }
+      } catch (error) {
+        responseBox.className = 'response error';
+        responseBox.style.display = 'block';
+        responseBox.innerHTML = `<strong>Error:</strong> ${error.message}`;
+      }
+    });
+  </script>
+</body>
+</html>
