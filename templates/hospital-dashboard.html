@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OncoSense - Hospital Dashboard</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #5ee7df 0%, #b490ca 100%);
+      min-height: 100vh;
+      margin: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+    header {
+      position: absolute;
+      top: 0;
+      width: 100%;
+      text-align: center;
+      background: rgba(0,0,0,0.3);
+      color: white;
+      padding: 12px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: 1px;
+    }
+    .container {
+      background: #fff;
+      padding: 35px;
+      border-radius: 18px;
+      text-align: center;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.25);
+      max-width: 420px;
+      width: 100%;
+      animation: fadeIn 0.6s ease;
+    }
+    h1 { color: #5e60ce; margin-bottom: 10px; }
+    h2 { color: #333; margin-bottom: 20px; }
+    p { margin-bottom: 20px; color: #555; }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 14px;
+      margin: 12px 0;
+      background: linear-gradient(135deg, #48c6ef, #6f86d6);
+      color: white;
+      font-size: 16px;
+      border-radius: 10px;
+      text-decoration: none;
+      cursor: pointer;
+      border: none;
+      transition: all 0.25s ease;
+    }
+    .btn:hover {
+      transform: scale(1.03);
+      box-shadow: 0 6px 18px rgba(72,198,239,0.4);
+    }
+    form { display: flex; flex-direction: column; }
+    form input { padding: 12px; margin: 8px 0; border: 1px solid #ccc; border-radius: 8px; }
+    ul { list-style: none; padding: 0; }
+    ul li { margin: 12px 0; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+  </style>
+</head>
+<body>
+
+  <header>🏥 OncoSense - Hospital Dashboard</header>
+
+  <div class="container">
+
+    <!-- Main Dashboard -->
+    <div id="main-dashboard">
+      <h1>Welcome</h1>
+      <p>Select your role to proceed:</p>
+      <button class="btn" onclick="showAdminLogin()">👨‍💼 Admin</button>
+      <button class="btn" onclick="showDoctorLogin()">👩‍⚕️ Doctor</button>
+    </div>
+
+    <!-- Admin Login -->
+    <div id="admin-login" style="display:none;">
+      <h2>Admin Login</h2>
+      <form onsubmit="loginAdmin(event)">
+        <input type="text" name="admin_id" placeholder="Admin ID" required>
+        <input type="password" name="password" placeholder="Password" required>
+        <button class="btn" type="submit">Login</button>
+      </form>
+      <button class="btn" onclick="goBack()">⬅ Back</button>
+    </div>
+
+    <!-- Doctor Login -->
+    <div id="doctor-login" style="display:none;">
+      <h2>Doctor Login</h2>
+      <form onsubmit="loginDoctor(event)">
+        <input type="text" name="doctor_id" placeholder="Doctor ID" required>
+        <input type="password" name="password" placeholder="Password" required>
+        <button class="btn" type="submit">Login</button>
+      </form>
+      <button class="btn" onclick="goBack()">⬅ Back</button>
+    </div>
+
+    <!-- Admin Dashboard -->
+    <div id="admin-dashboard" style="display:none;">
+      <h2>Admin Dashboard</h2>
+      <ul>
+        <li><button class="btn" onclick="fetchAdminData('doctors')">👨‍⚕️ Manage Doctors</button></li>
+        <li><button class="btn" onclick="fetchAdminData('patients')">📂 View Patient Records</button></li>
+        <li><button class="btn" onclick="fetchAdminData('reports')">📊 Analytics & Reports</button></li>
+        <li><button class="btn" onclick="fetchAdminData('settings')">⚙ System Settings</button></li>
+      </ul>
+      <button class="btn" onclick="logout()">🚪 Logout</button>
+      <div id="admin-output" style="margin-top: 20px;"></div>
+    </div>
+
+    <!-- Doctor Dashboard -->
+    <div id="doctor-dashboard" style="display:none;">
+      <h2>Doctor Dashboard</h2>
+      <ul>
+        <li><button class="btn" onclick="fetchDoctorData('new-patient')">📝 Enter New Patient Data</button></li>
+        <li><button class="btn" onclick="fetchDoctorData('history')">📖 View Patient History</button></li>
+        <li><button class="btn" onclick="fetchDoctorData('non-cancer')">🧾 Non-Cancer Cases</button></li>
+      </ul>
+      <button class="btn" onclick="logout()">🚪 Logout</button>
+      <div id="doctor-output" style="margin-top: 20px;"></div>
+    </div>
+
+  </div>
+
+  <script>
+    // Show login forms
+    function showAdminLogin() {
+      document.getElementById("main-dashboard").style.display = "none";
+      document.getElementById("admin-login").style.display = "block";
+    }
+    function showDoctorLogin() {
+      document.getElementById("main-dashboard").style.display = "none";
+      document.getElementById("doctor-login").style.display = "block";
+    }
+
+    // Admin login
+    async function loginAdmin(event) {
+      event.preventDefault();
+      const form = event.target;
+      const formData = new FormData(form);
+
+      const res = await fetch("http://localhost:8000/admin/login", {
+        method: "POST",
+        body: formData
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        document.getElementById("admin-login").style.display = "none";
+        document.getElementById("admin-dashboard").style.display = "block";
+      } else {
+        alert(data.message);
+      }
+    }
+
+    // Doctor login
+    async function loginDoctor(event) {
+      event.preventDefault();
+      const form = event.target;
+      const formData = new FormData(form);
+
+      const res = await fetch("http://localhost:8000/doctor/login", {
+        method: "POST",
+        body: formData
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        document.getElementById("doctor-login").style.display = "none";
+        document.getElementById("doctor-dashboard").style.display = "block";
+      } else {
+        alert(data.message);
+      }
+    }
+
+    // Back button
+    function goBack() {
+      document.getElementById("admin-login").style.display = "none";
+      document.getElementById("doctor-login").style.display = "none";
+      document.getElementById("main-dashboard").style.display = "block";
+    }
+
+    // Logout
+    function logout() {
+      document.getElementById("admin-dashboard").style.display = "none";
+      document.getElementById("doctor-dashboard").style.display = "none";
+      document.getElementById("main-dashboard").style.display = "block";
+    }
+
+    // Fetch admin routes
+    async function fetchAdminData(route) {
+      const res = await fetch(`http://localhost:8000/admin/${route}`);
+      const data = await res.json();
+      document.getElementById("admin-output").innerText = JSON.stringify(data, null, 2);
+    }
+
+    // Fetch doctor routes
+    async function fetchDoctorData(route) {
+      const res = await fetch(`http://localhost:8000/doctor/${route}`);
+      const data = await res.json();
+      document.getElementById("doctor-output").innerText = JSON.stringify(data, null, 2);
+    }
+  </script>
+</body>
+</html>
+
+
+
