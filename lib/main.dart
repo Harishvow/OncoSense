@@ -1,22 +1,18 @@
 import 'package:flutter/material.dart';
-import 'package:my_app/pages/role.dart';
-
+import 'login_screen.dart';
 
 void main() {
-  runApp(const MyApp());
+  runApp(OncoSenseApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
-
+class OncoSenseApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Assignment App',
+      title: 'OncoSense',
       theme: ThemeData(primarySwatch: Colors.blue),
-      home: Role(),
       debugShowCheckedModeBanner: false,
+      home: LoginScreen(),
     );
   }
 }
-

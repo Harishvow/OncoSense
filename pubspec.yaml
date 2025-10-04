@@ -11,14 +11,22 @@ dependencies:
   flutter:
     sdk: flutter
 
+  # 🌟 UI + Core
   cupertino_icons: ^1.0.8
   flutter_slidable: ^4.0.0
+
+  # 🌟 Local Storage
   hive: ^2.2.3
   hive_flutter: ^1.1.0
-  file_picker: ^5.3.2
   path_provider: ^2.1.2
+
+  # 🌟 File Handling + Upload
+  file_picker: ^5.3.2
+  image_picker: ^1.1.0
+
+  # 🌟 Networking + Backend
   http: ^1.2.1
-  proto_base_client: ^2.1.1-dev  # 🔥 Add this line
+  proto_base_client: ^2.1.1-dev
 
 dev_dependencies:
   flutter_test:
