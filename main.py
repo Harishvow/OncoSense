@@ -1,150 +1,240 @@
-from fastapi import FastAPI, Form, UploadFile, File
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Form, Depends, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from pathlib import Path
-from typing import List
+from sqlalchemy.orm import Session
+from datetime import datetime
+import os, json, time, re
+import numpy as np
+from PIL import Image
+import pytesseract
 
-app = FastAPI()
+# ✅ Import models & DB session
+from database import get_db, Admin, PatientProfile, DailyCheckIn, Alert, Prescription
 
 # ----------------------
-# CORS
+# FastAPI App
 # ----------------------
+app = FastAPI(title="OncoSense API", version="1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # allow all for development
+    allow_origins=["*"],  # allow Flutter app
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # ----------------------
-# Paths
+# Patient Login
 # ----------------------
-BASE_DIR = Path(__file__).parent
-HTML_DIR = BASE_DIR / "templates"  # Put your 4 HTML files here
-UPLOAD_DIR = BASE_DIR / "uploads"
-UPLOAD_DIR.mkdir(exist_ok=True)
+@app.post("/patient/login")
+async def patient_login(patient_id: str = Form(...), db: Session = Depends(get_db)):
+    patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
+    if patient:
+        return {
+            "success": True,
+            "patient_id": patient.patient_id,
+            "name": patient.name,
+            "gender": patient.gender,
+            "age": patient.age,
+            "cancer_type": patient.cancer_type,
+            "cancer_stage": patient.cancer_stage,
+            "speciality": patient.speciality
+        }
+    return {"success": False, "message": "Patient ID not found"}
 
 # ----------------------
-# Mock Users
+# Save Patient Profile
 # ----------------------
-admins = {"admin123": "password123"}
-doctors = {"doc001": "docpass"}
+@app.post("/patient/profile/save/{patient_id}")
+async def save_profile(patient_id: str,
+                       previous_surgeries: str = Form(""),
+                       other_conditions: str = Form(""),
+                       current_medications: str = Form(""),
+                       allergies: str = Form(""),
+                       family_cancer_history: str = Form(""),
+                       smoking: str = Form(""),
+                       alcohol: str = Form(""),
+                       exercise: str = Form(""),
+                       diet: str = Form(""),
+                       sleep_quality: str = Form(""),
+                       db: Session = Depends(get_db)):
 
-# ===========================
-# Serve HTML pages
-# ===========================
-@app.get("/", response_class=FileResponse)
-async def hospital_dashboard():
-    return FileResponse(HTML_DIR / "hospital_dashboard.html")
+    profile = db.query(PatientProfile).filter(PatientProfile.patient_id == patient_id).first()
+    if not profile:
+        profile = PatientProfile(patient_id=patient_id)
+        db.add(profile)
 
-@app.get("/index", response_class=FileResponse)
-async def index_page():
-    return FileResponse(HTML_DIR / "index.html")
+    profile.previous_surgeries = previous_surgeries
+    profile.other_conditions = other_conditions
+    profile.current_medications = current_medications
+    profile.allergies = allergies
+    profile.family_cancer_history = family_cancer_history
+    profile.smoking = smoking
+    profile.alcohol = alcohol
+    profile.exercise = exercise
+    profile.diet = diet
+    profile.sleep_quality = sleep_quality
+    profile.profile_completed = 1
 
-@app.get("/cancer-patient-input", response_class=FileResponse)
-async def cancer_input_page():
-    return FileResponse(HTML_DIR / "cancer-patient-input.html")
+    db.commit()
+    return {"success": True, "message": "Profile saved successfully ✅"}
 
-@app.get("/non-cancer-patient-input", response_class=FileResponse)
-async def non_cancer_input_page():
-    return FileResponse(HTML_DIR / "non-cancer-patient-input.html")
+# ----------------------
+# AI Logic (Symptom-based Risk Detection)
+# ----------------------
+def evaluate_checkin_and_flag(checkin: DailyCheckIn):
+    """Analyze symptoms & return (risk_score, reason, alert_flag)"""
+    if checkin.pain_level and checkin.pain_level >= 8:
+        return 0.95, "Severe pain reported", 2
+    if checkin.pain_level and checkin.pain_level >= 6 and (checkin.exercise_done.lower() == "no" or checkin.sleep_hours <= 4):
+        return 0.80, "High pain + poor rest or no exercise", 2
 
-# ===========================
-# Admin Login
-# ===========================
-@app.post("/admin/login")
-async def admin_login(admin_id: str = Form(...), password: str = Form(...)):
-    if admins.get(admin_id) == password:
-        return JSONResponse({"success": True, "role": "admin"})
-    return JSONResponse({"success": False, "message": "Invalid Admin Credentials"})
+    # simple weighted risk formula
+    risk = (checkin.pain_level or 0) / 10 * 0.6 \
+           + ((5 - (checkin.sleep_hours or 5)) / 5) * 0.3 \
+           + (checkin.fatigue_level or 0) / 10 * 0.1
 
-# ===========================
-# Doctor Login
-# ===========================
-@app.post("/doctor/login")
-async def doctor_login(doctor_id: str = Form(...), password: str = Form(...)):
-    if doctors.get(doctor_id) == password:
-        return JSONResponse({"success": True, "role": "doctor"})
-    return JSONResponse({"success": False, "message": "Invalid Doctor Credentials"})
+    alert_flag = 1 if risk > 0.45 else 0
+    reason = "Anomalous symptom pattern" if alert_flag else "No concerning change"
+    return risk, reason, alert_flag
 
-# ===========================
-# Cancer Patient Submission
-# ===========================
-@app.post("/cancer-patient-input/")
-async def submit_cancer_patient(
-    hospital_id: str = Form(...),
-    emergency_contact: str = Form(...),
-    medical_records: UploadFile = File(...)
-):
-    # Save uploaded file
-    file_path = UPLOAD_DIR / medical_records.filename
-    with open(file_path, "wb") as f:
-        f.write(await medical_records.read())
 
-    return JSONResponse({
-        "hospital_id": hospital_id,
-        "emergency_contact": emergency_contact,
-        "uploaded_file": medical_records.filename
-    })
+def invisible_guardian_message(alert_flag: int, reason: str):
+    """Friendly response to patient (invisible guardian tone)"""
+    if alert_flag == 0:
+        return "You're doing well today 💙 — keep it up!"
+    if alert_flag == 1:
+        return f"We noticed some changes: {reason}. Please rest & stay hydrated 🌿"
+    return f"Immediate action required 🚨: {reason}. Your doctor has been alerted."
 
-# ===========================
-# Non-Cancer Patient Submission
-# ===========================
-@app.post("/non-cancer-patient-input/")
-async def submit_non_cancer_patient(
-    name: str = Form(...),
-    age: str = Form(...),
-    gender: str = Form(...),
-    contact: str = Form(...),
-    lifestyle: List[str] = Form([]),
-    health_records: UploadFile = File(...)
-):
-    # Save uploaded file
-    file_path = UPLOAD_DIR / health_records.filename
-    with open(file_path, "wb") as f:
-        f.write(await health_records.read())
+# ----------------------
+# Daily Check-in Endpoint
+# ----------------------
+@app.post("/patient/checkin/{patient_id}")
+async def patient_checkin(patient_id: str,
+                          mood_score: int = Form(...),
+                          exercise_done: str = Form(...),
+                          sleep_hours: int = Form(...),
+                          pain_level: int = Form(...),
+                          fatigue_level: int = Form(0),
+                          appetite: str = Form(""),
+                          db: Session = Depends(get_db)):
 
-    return JSONResponse({
-        "name": name,
-        "age": age,
-        "gender": gender,
-        "contact": contact,
-        "lifestyle": ", ".join(lifestyle),
-        "uploaded_file": health_records.filename
-    })
+    chk = DailyCheckIn(
+        patient_id=patient_id,
+        date=datetime.utcnow().isoformat(),
+        pain_level=pain_level,
+        fatigue_level=fatigue_level,
+        appetite=appetite,
+        sleep_hours=sleep_hours,
+        exercise_done=exercise_done
+    )
+    db.add(chk)
+    db.commit()
+    db.refresh(chk)
 
-# ===========================
-# Optional: Admin & Doctor Routes
-# ===========================
-@app.get("/admin/doctors")
-async def manage_doctors():
-    return {"doctors": ["Dr. John", "Dr. Smith", "Dr. Alice"]}
+    # 🧠 AI risk evaluation
+    risk, reason, alert_flag = evaluate_checkin_and_flag(chk)
+    chk.risk_score = int(risk * 100)
+    chk.alert_flag = alert_flag
+    db.commit()
 
-@app.get("/admin/patients")
-async def view_patients():
-    return {"patients": ["Patient A", "Patient B", "Patient C"]}
+    # 🚨 Create alert if risky
+    if alert_flag > 0:
+        alert = Alert(
+            patient_id=patient_id,
+            risk_level="High" if alert_flag == 2 else "Medium",
+            reason=reason,
+            status="Pending"
+        )
+        db.add(alert)
+        db.commit()
 
-@app.get("/admin/reports")
-async def analytics_reports():
-    return {"reports": "Analytics data here"}
+    msg = invisible_guardian_message(alert_flag, reason)
+    return {
+        "success": True,
+        "risk_score": chk.risk_score,
+        "alert_flag": chk.alert_flag,
+        "message": msg
+    }
 
-@app.get("/admin/settings")
-async def system_settings():
-    return {"settings": "System settings here"}
+# ----------------------
+# Prescription Upload (OCR)
+# ----------------------
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-@app.get("/doctor/new-patient")
-async def new_patient():
-    return {"message": "Form for entering new patient data"}
+@app.post("/prescription/upload/{patient_id}")
+async def upload_prescription(patient_id: str, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    contents = await file.read()
+    filename = f"{patient_id}_{int(time.time())}_{file.filename}"
+    path = os.path.join(UPLOAD_DIR, filename)
 
-@app.get("/doctor/history")
-async def patient_history():
-    return {"history": "Patient history records"}
+    with open(path, "wb") as f:
+        f.write(contents)
 
-@app.post("/doctor/predict")
-async def cancer_prediction(patient_id: str = Form(...)):
-    return {"patient_id": patient_id, "prediction": "Low Risk"}
+    text = ""
+    try:
+        img = Image.open(path)
+        text = pytesseract.image_to_string(img, lang="eng")
+    except Exception:
+        text = "OCR processing failed"
 
-@app.get("/doctor/non-cancer")
-async def non_cancer_cases():
-    return {"cases": ["Case X", "Case Y", "Case Z"]}
+    meds = re.findall(r"[A-Za-z]{3,20}\s*\d{0,4}mg", text)
+    meds = list(dict.fromkeys(meds))[:15]
+
+    pres = Prescription(
+        patient_id=patient_id,
+        uploaded_at=datetime.utcnow().isoformat(),
+        filename=filename,
+        text=text,
+        structured=json.dumps({"medicines": meds})
+    )
+    db.add(pres)
+    db.commit()
+
+    return {"success": True, "detected_medicines": meds, "filename": filename}
+
+# ----------------------
+# Dashboard Summary
+# ----------------------
+@app.get("/patient/dashboard/{patient_id}")
+def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
+    patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
+    if not patient:
+        return {"success": False, "message": "Patient not found"}
+
+    profile = db.query(PatientProfile).filter(PatientProfile.patient_id == patient_id).first()
+    last_checkin = db.query(DailyCheckIn).filter(
+        DailyCheckIn.patient_id == patient_id
+    ).order_by(DailyCheckIn.id.desc()).first()
+
+    # AI risk classification for dashboard color indicator
+    ai_risk = "Low"
+    reason = "Stable"
+    if last_checkin:
+        if last_checkin.alert_flag == 2:
+            ai_risk = "High"; reason = "Critical alert triggered"
+        elif last_checkin.alert_flag == 1:
+            ai_risk = "Medium"; reason = "Moderate health fluctuation"
+
+    return {
+        "success": True,
+        "patient": {
+            "patient_id": patient.patient_id,
+            "name": patient.name,
+            "gender": patient.gender,
+            "age": patient.age,
+            "cancer_type": patient.cancer_type,
+            "cancer_stage": patient.cancer_stage,
+            "speciality": patient.speciality,
+        },
+        "profile_completed": bool(profile and profile.profile_completed == 1),
+        "last_checkin": {
+            "pain_level": last_checkin.pain_level if last_checkin else None,
+            "fatigue_level": last_checkin.fatigue_level if last_checkin else None,
+            "appetite": last_checkin.appetite if last_checkin else None,
+            "sleep_hours": last_checkin.sleep_hours if last_checkin else None,
+            "exercise_done": last_checkin.exercise_done if last_checkin else None,
+        } if last_checkin else None,
+        "ai_risk": {"risk_level": ai_risk, "reason": reason}
+    }
