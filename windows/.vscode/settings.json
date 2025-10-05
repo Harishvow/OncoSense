@@ -1,0 +1,8 @@
+{
+  // Hide IntelliSense squiggles for generated Flutter files
+  "files.exclude": {
+    "**/windows/flutter/**": true,
+    "**/windows/runner/**": true
+  },
+  "C_Cpp.errorSquiggles": "Disabled"
+}
