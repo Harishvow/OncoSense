@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, Integer, String, Text, LargeBinary
+from sqlalchemy import create_engine, Column, Integer, String, Text, LargeBinary, Float
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime
@@ -78,27 +78,23 @@ class Prescription(Base):
     structured = Column(Text)
 class GeneralPatient(Base):
     __tablename__ = "general_patients"
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, primary_key=True, index=True)
     name = Column(String)
     age = Column(Integer)
     gender = Column(String)
     contact = Column(String)
-    lifestyle = Column(String)
 
-
-# NEW — Daily Health Check-ins for Non-Cancer
 class GeneralCheckIn(Base):
     __tablename__ = "general_checkins"
-    id = Column(Integer, primary_key=True)
-    patient_id = Column(Integer)
-    date = Column(String)
-    mood = Column(Integer)
-    stress = Column(Integer)
-    sleep_hours = Column(Integer)
-    activity_level = Column(String)
-    diet_quality = Column(String)
-    risk_score = Column(Integer, default=0)
-    alert_flag = Column(Integer, default=0)
+    id = Column(Integer, primary_key=True, index=True)
+    patient_id = Column(Integer, index=True)
+    sleep_hours = Column(Float)
+    steps_count = Column(Integer)
+    active_minutes = Column(Integer)
+    calories = Column(Float)
+    water_intake = Column(Float)
+    risk_score = Column(Float)
+    risk_label = Column(String)
 
 
 
