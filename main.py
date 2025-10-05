@@ -2,29 +2,37 @@ from fastapi import FastAPI, Form, Depends, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from datetime import datetime
-import os, json, time, re
-import numpy as np
+import os
+import time
+import re
+import json
 from PIL import Image
 import pytesseract
 
-# ✅ Import models & DB session
 from database import get_db, Admin, PatientProfile, DailyCheckIn, Alert, Prescription
+from ai_models import risk_ai
+from ai_assistant import ai_assistant  # 🧠 Your new AI assistant
 
-# ----------------------
-# FastAPI App
-# ----------------------
-app = FastAPI(title="OncoSense API", version="1.0")
+app = FastAPI(title="OncoSense API", version="2.0")
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # allow Flutter app
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ----------------------
-# Patient Login
-# ----------------------
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+# ============================================================
+# PATIENT LOGIN
+# ============================================================
 @app.post("/patient/login")
 async def patient_login(patient_id: str = Form(...), db: Session = Depends(get_db)):
     patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
@@ -39,25 +47,27 @@ async def patient_login(patient_id: str = Form(...), db: Session = Depends(get_d
             "cancer_stage": patient.cancer_stage,
             "speciality": patient.speciality
         }
-    return {"success": False, "message": "Patient ID not found"}
+    return {"success": False, "message": "❌ Patient ID not found"}
 
-# ----------------------
-# Save Patient Profile
-# ----------------------
+
+# ============================================================
+# SAVE PATIENT PROFILE
+# ============================================================
 @app.post("/patient/profile/save/{patient_id}")
-async def save_profile(patient_id: str,
-                       previous_surgeries: str = Form(""),
-                       other_conditions: str = Form(""),
-                       current_medications: str = Form(""),
-                       allergies: str = Form(""),
-                       family_cancer_history: str = Form(""),
-                       smoking: str = Form(""),
-                       alcohol: str = Form(""),
-                       exercise: str = Form(""),
-                       diet: str = Form(""),
-                       sleep_quality: str = Form(""),
-                       db: Session = Depends(get_db)):
-
+async def save_profile(
+    patient_id: str,
+    previous_surgeries: str = Form(""),
+    other_conditions: str = Form(""),
+    current_medications: str = Form(""),
+    allergies: str = Form(""),
+    family_cancer_history: str = Form(""),
+    smoking: str = Form(""),
+    alcohol: str = Form(""),
+    exercise: str = Form(""),
+    diet: str = Form(""),
+    sleep_quality: str = Form(""),
+    db: Session = Depends(get_db)
+):
     profile = db.query(PatientProfile).filter(PatientProfile.patient_id == patient_id).first()
     if not profile:
         profile = PatientProfile(patient_id=patient_id)
@@ -76,39 +86,15 @@ async def save_profile(patient_id: str,
     profile.profile_completed = 1
 
     db.commit()
-    return {"success": True, "message": "Profile saved successfully ✅"}
-
-# ----------------------
-# AI Logic (Symptom-based Risk Detection)
-# ----------------------
-def evaluate_checkin_and_flag(checkin: DailyCheckIn):
-    """Analyze symptoms & return (risk_score, reason, alert_flag)"""
-    if checkin.pain_level and checkin.pain_level >= 8:
-        return 0.95, "Severe pain reported", 2
-    if checkin.pain_level and checkin.pain_level >= 6 and (checkin.exercise_done.lower() == "no" or checkin.sleep_hours <= 4):
-        return 0.80, "High pain + poor rest or no exercise", 2
-
-    # simple weighted risk formula
-    risk = (checkin.pain_level or 0) / 10 * 0.6 \
-           + ((5 - (checkin.sleep_hours or 5)) / 5) * 0.3 \
-           + (checkin.fatigue_level or 0) / 10 * 0.1
-
-    alert_flag = 1 if risk > 0.45 else 0
-    reason = "Anomalous symptom pattern" if alert_flag else "No concerning change"
-    return risk, reason, alert_flag
+    return {"success": True, "message": "✅ Profile saved successfully"}
 
 
-def invisible_guardian_message(alert_flag: int, reason: str):
-    """Friendly response to patient (invisible guardian tone)"""
-    if alert_flag == 0:
-        return "You're doing well today 💙 — keep it up!"
-    if alert_flag == 1:
-        return f"We noticed some changes: {reason}. Please rest & stay hydrated 🌿"
-    return f"Immediate action required 🚨: {reason}. Your doctor has been alerted."
-
-# ----------------------
-# Daily Check-in Endpoint
-# ----------------------
+# ============================================================
+# DAILY CHECK-IN (AI + Assistant Integrated)
+# ============================================================
+# ============================================================
+# DAILY CHECK-IN
+# ============================================================
 @app.post("/patient/checkin/{patient_id}")
 async def patient_checkin(patient_id: str,
                           mood_score: int = Form(...),
@@ -116,53 +102,101 @@ async def patient_checkin(patient_id: str,
                           sleep_hours: int = Form(...),
                           pain_level: int = Form(...),
                           fatigue_level: int = Form(0),
+                          headache_level: int = Form(0),
+                          vision_issue: str = Form("no"),
+                          dizziness: str = Form("no"),
                           appetite: str = Form(""),
                           db: Session = Depends(get_db)):
 
-    chk = DailyCheckIn(
+    # Get patient info
+    patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
+    cancer_type = patient.cancer_type if patient else "general"
+
+    # 🧠 Step 1: AI risk calculation
+    risk_result = risk_ai.calculate_risk(
+        pain_level=pain_level,
+        fatigue_level=fatigue_level,
+        sleep_hours=sleep_hours,
+        cancer_type=cancer_type,
+        headache_level=headache_level,
+        vision_issue=vision_issue,
+        dizziness=dizziness,
+        exercise_done=exercise_done
+    )
+
+    # 🧠 Step 2: Get last check-in record
+    last_checkin = db.query(DailyCheckIn).filter(
+        DailyCheckIn.patient_id == patient_id
+    ).order_by(DailyCheckIn.id.desc()).first()
+
+    # 🧮 Step 3: Calculate consecutive high-risk days
+    consecutive_high = 0
+    if last_checkin:
+        if last_checkin.risk_score >= 70 and risk_result['risk_score'] >= 70:
+            consecutive_high = last_checkin.consecutive_high_days + 1
+        elif risk_result['risk_score'] >= 70:
+            consecutive_high = 1
+        else:
+            consecutive_high = 0
+    else:
+        if risk_result['risk_score'] >= 70:
+            consecutive_high = 1
+
+    # 🧠 Step 4: Save check-in data
+    checkin = DailyCheckIn(
         patient_id=patient_id,
         date=datetime.utcnow().isoformat(),
         pain_level=pain_level,
         fatigue_level=fatigue_level,
         appetite=appetite,
         sleep_hours=sleep_hours,
-        exercise_done=exercise_done
+        exercise_done=exercise_done,
+        headache_level=headache_level,
+        vision_issue=vision_issue,
+        dizziness=dizziness,
+        risk_score=risk_result['risk_score'],
+        alert_flag=risk_result['alert_flag'],
+        consecutive_high_days=consecutive_high
     )
-    db.add(chk)
-    db.commit()
-    db.refresh(chk)
-
-    # 🧠 AI risk evaluation
-    risk, reason, alert_flag = evaluate_checkin_and_flag(chk)
-    chk.risk_score = int(risk * 100)
-    chk.alert_flag = alert_flag
+    db.add(checkin)
     db.commit()
 
-    # 🚨 Create alert if risky
-    if alert_flag > 0:
+    # 🧠 Step 5: Only alert after 7 consecutive high-risk days
+    should_alert = (risk_result['alert_flag'] == 2 and consecutive_high >= 7)
+
+    if should_alert:
         alert = Alert(
             patient_id=patient_id,
-            risk_level="High" if alert_flag == 2 else "Medium",
-            reason=reason,
-            status="Pending"
+            risk_level="High",
+            reason=f"🚨 {patient.name} has been in high-risk condition for {consecutive_high} consecutive days. Immediate medical review recommended.",
+            status="Pending",
+            created_at=datetime.utcnow().isoformat()
         )
         db.add(alert)
         db.commit()
 
-    msg = invisible_guardian_message(alert_flag, reason)
+    # 🧠 Step 6: Adaptive message for patient
+    if risk_result['alert_flag'] == 0:
+        message = "✅ You’re doing well! Keep following your treatment plan."
+    elif risk_result['alert_flag'] == 1:
+        message = f"⚠️ Moderate symptoms: {risk_result['reason']}. Stay cautious and rest."
+    else:
+        if should_alert:
+            message = "🚨 High risk detected for 7 days in a row! Your doctor has been notified."
+        else:
+            message = f"⚠️ High symptoms today ({consecutive_high}/7). Monitoring your pattern — no alert sent yet."
+
     return {
         "success": True,
-        "risk_score": chk.risk_score,
-        "alert_flag": chk.alert_flag,
-        "message": msg
+        "risk_score": risk_result['risk_score'],
+        "alert_flag": risk_result['alert_flag'],
+        "consecutive_high_days": consecutive_high,
+        "message": message
     }
 
-# ----------------------
-# Prescription Upload (OCR)
-# ----------------------
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
+# ============================================================
+# PRESCRIPTION UPLOAD (OCR + AI Integration)
+# ============================================================
 @app.post("/prescription/upload/{patient_id}")
 async def upload_prescription(patient_id: str, file: UploadFile = File(...), db: Session = Depends(get_db)):
     contents = await file.read()
@@ -172,31 +206,38 @@ async def upload_prescription(patient_id: str, file: UploadFile = File(...), db:
     with open(path, "wb") as f:
         f.write(contents)
 
-    text = ""
+    # 🧾 OCR Process
     try:
         img = Image.open(path)
         text = pytesseract.image_to_string(img, lang="eng")
-    except Exception:
-        text = "OCR processing failed"
+    except Exception as e:
+        text = f"OCR processing failed: {str(e)}"
 
-    meds = re.findall(r"[A-Za-z]{3,20}\s*\d{0,4}mg", text)
-    meds = list(dict.fromkeys(meds))[:15]
+    # 💊 Extract medicine names using Regex
+    medicines = re.findall(r"[A-Za-z]{3,20}\s*\d{0,4}mg", text)
+    medicines = list(dict.fromkeys(medicines))[:15]
 
-    pres = Prescription(
+    # 💾 Save to database
+    prescription = Prescription(
         patient_id=patient_id,
         uploaded_at=datetime.utcnow().isoformat(),
         filename=filename,
         text=text,
-        structured=json.dumps({"medicines": meds})
+        structured=json.dumps({"medicines": medicines})
     )
-    db.add(pres)
+    db.add(prescription)
     db.commit()
 
-    return {"success": True, "detected_medicines": meds, "filename": filename}
+    return {
+        "success": True,
+        "detected_medicines": medicines,
+        "filename": filename
+    }
 
-# ----------------------
-# Dashboard Summary
-# ----------------------
+
+# ============================================================
+# DASHBOARD (with AI Summary)
+# ============================================================
 @app.get("/patient/dashboard/{patient_id}")
 def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
     patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
@@ -204,18 +245,35 @@ def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
         return {"success": False, "message": "Patient not found"}
 
     profile = db.query(PatientProfile).filter(PatientProfile.patient_id == patient_id).first()
-    last_checkin = db.query(DailyCheckIn).filter(
-        DailyCheckIn.patient_id == patient_id
-    ).order_by(DailyCheckIn.id.desc()).first()
 
-    # AI risk classification for dashboard color indicator
+    last_checkin = (
+        db.query(DailyCheckIn)
+        .filter(DailyCheckIn.patient_id == patient_id)
+        .order_by(DailyCheckIn.id.desc())
+        .first()
+    )
+
+    recent_checkins = (
+        db.query(DailyCheckIn)
+        .filter(DailyCheckIn.patient_id == patient_id)
+        .order_by(DailyCheckIn.id.desc())
+        .limit(7)
+        .all()
+    )
+
+    # 🧠 AI Risk Summary for Dashboard
     ai_risk = "Low"
-    reason = "Stable"
+    reason = "Stable condition"
     if last_checkin:
         if last_checkin.alert_flag == 2:
-            ai_risk = "High"; reason = "Critical alert triggered"
+            ai_risk = "High"
+            reason = "Critical alert triggered by AI model"
         elif last_checkin.alert_flag == 1:
-            ai_risk = "Medium"; reason = "Moderate health fluctuation"
+            ai_risk = "Medium"
+            reason = "Moderate health concerns detected"
+
+    # 💬 AI Assistant message for UI
+    ai_message = ai_assistant.generate_response(ai_risk)
 
     return {
         "success": True,
@@ -229,12 +287,61 @@ def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
             "speciality": patient.speciality,
         },
         "profile_completed": bool(profile and profile.profile_completed == 1),
+        "recent_checkins": [
+            {
+                "date": chk.date,
+                "pain_level": chk.pain_level,
+                "fatigue_level": chk.fatigue_level,
+                "appetite": chk.appetite,
+                "sleep_hours": chk.sleep_hours,
+                "exercise_done": chk.exercise_done,
+                "headache_level": chk.headache_level,
+                "vision_issue": chk.vision_issue,
+                "dizziness": chk.dizziness,
+                "risk_score": chk.risk_score,
+                "alert_flag": chk.alert_flag,
+            }
+            for chk in recent_checkins
+        ],
         "last_checkin": {
-            "pain_level": last_checkin.pain_level if last_checkin else None,
-            "fatigue_level": last_checkin.fatigue_level if last_checkin else None,
-            "appetite": last_checkin.appetite if last_checkin else None,
-            "sleep_hours": last_checkin.sleep_hours if last_checkin else None,
-            "exercise_done": last_checkin.exercise_done if last_checkin else None,
+            "date": last_checkin.date,
+            "pain_level": last_checkin.pain_level,
+            "fatigue_level": last_checkin.fatigue_level,
+            "appetite": last_checkin.appetite,
+            "sleep_hours": last_checkin.sleep_hours,
+            "exercise_done": last_checkin.exercise_done,
+            "headache_level": last_checkin.headache_level,
+            "vision_issue": last_checkin.vision_issue,
+            "dizziness": last_checkin.dizziness,
+            "risk_score": last_checkin.risk_score,
+            "alert_flag": last_checkin.alert_flag,
         } if last_checkin else None,
-        "ai_risk": {"risk_level": ai_risk, "reason": reason}
+        "ai_risk": {
+            "risk_level": ai_risk,
+            "reason": reason,
+            "message": ai_message
+        },
     }
+
+
+# ============================================================
+# HEALTH CHECK
+# ============================================================
+@app.get("/")
+def read_root():
+    return {
+        "message": "✅ OncoSense API is running with AI Assistant",
+        "version": "2.0",
+        "endpoints": [
+            "/patient/login",
+            "/patient/profile/save/{patient_id}",
+            "/patient/checkin/{patient_id}",
+            "/prescription/upload/{patient_id}",
+            "/patient/dashboard/{patient_id}"
+        ]
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
