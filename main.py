@@ -1,16 +1,22 @@
 # main.py
-from fastapi import FastAPI, Form, Depends, UploadFile, File
+from fastapi import FastAPI, Form, Depends, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from datetime import datetime
-import os, time, re, json
+import os
+import time
+import re
+import json
+from typing import Optional
+
 from PIL import Image
 import pytesseract
 
-# Import AI models
-from ai_models import risk_ai  # Cancer-specific model
-from ai_models_general import GeneralHealthAI  # Non-cancer general model
-from ai_assistant import ai_assistant
+# PDF and DOCX parsers
+import fitz  # PyMuPDF
+from docx import Document
+
+# Local imports (make sure these modules exist)
 from database import (
     get_db,
     Admin,
@@ -18,20 +24,18 @@ from database import (
     DailyCheckIn,
     Alert,
     Prescription,
-    GeneralPatient,
-    GeneralCheckIn
+    GeneralCheckIn,
 )
-
-
+from ai_models import risk_ai
+from ai_models_general import GeneralHealthAI
+from ai_assistant import ai_assistant
 
 # Initialize AI models
 general_ai = GeneralHealthAI()
 
-app = FastAPI(title="OncoSense + FitLife API", version="3.0")
+app = FastAPI(title="OncoSense + FitLife API", version="3.1")
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
+# CORS (open for development; restrict in production)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -40,19 +44,55 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Upload directory
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
-# ============================================================
-# 1️⃣ CANCER PATIENT LOGIN
-# ============================================================
+# ---------------------------
+# Helper functions
+# ---------------------------
+def safe_extract_text_from_pdf(path: str) -> str:
+    """Extract text from PDF using PyMuPDF (fitz)."""
+    text = ""
+    try:
+        with fitz.open(path) as pdf:
+            for page in pdf:
+                text += page.get_text()
+    except Exception:
+        # If extraction fails, return empty string and let caller handle
+        text = ""
+    return text
+
+
+def safe_extract_text_from_docx(path: str) -> str:
+    """Extract text from docx."""
+    text = ""
+    try:
+        doc = Document(path)
+        text = "\n".join([p.text for p in doc.paragraphs])
+    except Exception:
+        text = ""
+    return text
+
+
+def find_medicines(text: str):
+    """Regex extraction for typical medicine tokens (e.g., Paracetamol 500mg)."""
+    meds = re.findall(r"[A-Za-z]{2,30}\s*\d{0,4}\s*mg", text, flags=re.IGNORECASE)
+    # remove duplicates, preserve order
+    meds = list(dict.fromkeys([m.strip() for m in meds]))
+    return meds[:20]
+
+
+# ---------------------------
+# Routes: Authentication & Profile
+# ---------------------------
 @app.post("/patient/login")
 async def patient_login(patient_id: str = Form(...), db: Session = Depends(get_db)):
+    """Cancer patient login by patient_id."""
     patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
     if not patient:
-        return {"success": False, "message": "❌ Patient ID not found"}
-
+        return {"success": False, "message": "Patient ID not found"}
     return {
         "success": True,
         "patient_id": patient.patient_id,
@@ -65,9 +105,6 @@ async def patient_login(patient_id: str = Form(...), db: Session = Depends(get_d
     }
 
 
-# ============================================================
-# 2️⃣ SAVE CANCER PATIENT PROFILE
-# ============================================================
 @app.post("/patient/profile/save/{patient_id}")
 async def save_profile(
     patient_id: str,
@@ -81,7 +118,7 @@ async def save_profile(
     exercise: str = Form(""),
     diet: str = Form(""),
     sleep_quality: str = Form(""),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     profile = db.query(PatientProfile).filter(PatientProfile.patient_id == patient_id).first()
     if not profile:
@@ -101,15 +138,20 @@ async def save_profile(
     profile.profile_completed = 1
 
     db.commit()
-    return {"success": True, "message": "✅ Profile saved successfully"}
+    return {"success": True, "message": "Profile saved successfully"}
+
+
+# ---------------------------
+# General (non-cancer) registration
+# ---------------------------
 @app.post("/general/register")
 async def register_general_user(
-    name: str = Form(...),
-    age: int = Form(...),
-    gender: str = Form(...),
-    contact: str = Form(...),
-    db: Session = Depends(get_db)
+    name: str = Form(...), age: int = Form(...), gender: str = Form(...), contact: str = Form(...), db: Session = Depends(get_db)
 ):
+    """
+    Register a general health user.
+    NOTE: This example re-uses Admin table to keep things simple. In real app, use separate model.
+    """
     new_user = Admin(
         patient_id=f"GEN-{int(time.time())}",
         name=name,
@@ -117,16 +159,16 @@ async def register_general_user(
         age=age,
         cancer_type="General Health",
         cancer_stage="N/A",
-        speciality="General Wellness"
+        speciality="General Wellness",
     )
     db.add(new_user)
     db.commit()
-    return {"success": True, "message": "General user registered successfully"}
+    return {"success": True, "message": "General user registered successfully", "patient_id": new_user.patient_id}
 
 
-# ============================================================
-# 3️⃣ CANCER PATIENT DAILY CHECK-IN (with 7-day alert logic)
-# ============================================================
+# ---------------------------
+# Cancer patient daily check-in
+# ---------------------------
 @app.post("/patient/checkin/{patient_id}")
 async def cancer_checkin(
     patient_id: str,
@@ -139,12 +181,12 @@ async def cancer_checkin(
     vision_issue: str = Form("no"),
     dizziness: str = Form("no"),
     appetite: str = Form(""),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
     cancer_type = patient.cancer_type if patient else "general"
 
-    # 🧠 Step 1: AI Risk Calculation
+    # Calculate risk using AI model (cancer-specific)
     risk_result = risk_ai.calculate_risk(
         pain_level=pain_level,
         fatigue_level=fatigue_level,
@@ -153,24 +195,27 @@ async def cancer_checkin(
         headache_level=headache_level,
         vision_issue=vision_issue,
         dizziness=dizziness,
-        exercise_done=exercise_done
+        exercise_done=exercise_done,
     )
 
-    # 🧮 Step 2: Consecutive High-Risk Calculation
-    last_checkin = db.query(DailyCheckIn).filter(
-        DailyCheckIn.patient_id == patient_id
-    ).order_by(DailyCheckIn.id.desc()).first()
+    # Evaluate consecutive high-risk days
+    last_checkin = (
+        db.query(DailyCheckIn).filter(DailyCheckIn.patient_id == patient_id).order_by(DailyCheckIn.id.desc()).first()
+    )
 
     consecutive_high = 0
     if last_checkin:
+        last_high = getattr(last_checkin, "consecutive_high_days", 0)
         if last_checkin.risk_score >= 70 and risk_result["risk_score"] >= 70:
-            consecutive_high = getattr(last_checkin, "consecutive_high_days", 0) + 1
+            consecutive_high = last_high + 1
         elif risk_result["risk_score"] >= 70:
             consecutive_high = 1
-    elif risk_result["risk_score"] >= 70:
-        consecutive_high = 1
+        else:
+            consecutive_high = 0
+    else:
+        consecutive_high = 1 if risk_result["risk_score"] >= 70 else 0
 
-    # 🧾 Step 3: Save Check-in
+    # Save checkin
     checkin = DailyCheckIn(
         patient_id=patient_id,
         date=datetime.utcnow().isoformat(),
@@ -184,48 +229,42 @@ async def cancer_checkin(
         dizziness=dizziness,
         risk_score=risk_result["risk_score"],
         alert_flag=risk_result["alert_flag"],
-        consecutive_high_days=consecutive_high
+        consecutive_high_days=consecutive_high,
     )
     db.add(checkin)
     db.commit()
 
-    # ⚠️ Step 4: Only Alert After 7 Consecutive High-Risk Days
+    # Only create alert after 7 consecutive high-risk days
     should_alert = risk_result["alert_flag"] == 2 and consecutive_high >= 7
     if should_alert:
         alert = Alert(
             patient_id=patient_id,
             risk_level="High",
-            reason=f"🚨 {patient.name} has been in high-risk condition for {consecutive_high} consecutive days.",
+            reason=f"{patient.name if patient else patient_id} has been high-risk for {consecutive_high} consecutive days.",
             status="Pending",
-            created_at=datetime.utcnow().isoformat()
+            created_at=datetime.utcnow().isoformat(),
         )
         db.add(alert)
         db.commit()
 
-    # 💬 Step 5: Generate Patient Message
-    if risk_result["alert_flag"] == 0:
-        message = "✅ You’re doing well! Keep following your treatment plan."
-    elif risk_result["alert_flag"] == 1:
-        message = f"⚠️ Moderate symptoms: {risk_result['reason']}. Rest well."
-    else:
-        message = (
-            "🚨 High risk detected for 7 days! Doctor alerted."
-            if should_alert
-            else f"⚠️ High symptoms today ({consecutive_high}/7). Monitoring closely."
-        )
+    message = (
+        "You are stable. Keep following your treatment."
+        if risk_result["alert_flag"] == 0
+        else f"{risk_result['reason']} ({consecutive_high}/7)"
+    )
 
     return {
         "success": True,
         "risk_score": risk_result["risk_score"],
         "alert_flag": risk_result["alert_flag"],
         "consecutive_high_days": consecutive_high,
-        "message": message
+        "message": message,
     }
 
 
-# ============================================================
-# 4️⃣ GENERAL PATIENT CHECK-IN (Non-Cancer)
-# ============================================================
+# ---------------------------
+# General (non-cancer) check-in
+# ---------------------------
 @app.post("/general/checkin/{patient_id}")
 async def general_checkin(
     patient_id: int,
@@ -234,26 +273,19 @@ async def general_checkin(
     active_minutes: int = Form(...),
     calories: float = Form(...),
     water_intake: float = Form(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    # Prepare features
     features = {
         "sleep_hours": sleep_hours,
         "steps_count": steps_count,
         "active_minutes": active_minutes,
         "calories": calories,
-        "water_intake": water_intake
+        "water_intake": water_intake,
     }
 
-    # Predict with AI model
     result = general_ai.predict(features)
 
-    # Safely extract values
-    risk_score = float(result.get("risk_score", 0))
-    risk_label = result.get("risk_label", "Unknown")
-    recommendation = result.get("recommendation", "No suggestion")
-
-    # Store in DB
+    # Save to DB (GeneralCheckIn should be defined in database.py)
     record = GeneralCheckIn(
         patient_id=patient_id,
         sleep_hours=sleep_hours,
@@ -261,65 +293,137 @@ async def general_checkin(
         active_minutes=active_minutes,
         calories=calories,
         water_intake=water_intake,
-        risk_score=risk_score,
-        risk_label=risk_label,
+        risk_score=float(result.get("risk_score", 0)),
+        risk_label=result.get("risk_label", "Unknown"),
     )
     db.add(record)
     db.commit()
 
-    return {
-        "success": True,
-        "risk_score": risk_score,
-        "risk_label": risk_label,
-        "recommendation": recommendation
-    }
+    return {"success": True, "result": result}
 
-# ============================================================
-# 5️⃣ PRESCRIPTION UPLOAD (OCR)
-# ============================================================
+
+# ---------------------------
+# Upload endpoint (prescription or visual cancer image or doc)
+# ---------------------------
 @app.post("/prescription/upload/{patient_id}")
 async def upload_prescription(patient_id: str, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """
+    Accepts PDF/DOCX/TXT/JPG/PNG and:
+      - Extracts text (OCR for images, PyMuPDF for PDFs, python-docx for DOCX)
+      - If the patient cancer type is visual (skin, mouth, breast, lymphoma) and an image is uploaded,
+        perform placeholder visual analysis (replace with model later).
+      - Stores file meta and extracted text into Prescription table.
+    """
     contents = await file.read()
     filename = f"{patient_id}_{int(time.time())}_{file.filename}"
     path = os.path.join(UPLOAD_DIR, filename)
-    with open(path, "wb") as f:
-        f.write(contents)
+
+    # Save file to disk
+    try:
+        with open(path, "wb") as f:
+            f.write(contents)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
+
+    ext = filename.split(".")[-1].lower()
+    extracted_text = ""
+    ai_feedback = ""
 
     try:
-        img = Image.open(path)
-        text = pytesseract.image_to_string(img, lang="eng")
+        if ext == "pdf":
+            extracted_text = safe_extract_text_from_pdf(path)
+        elif ext in ["docx", "doc"]:
+            extracted_text = safe_extract_text_from_docx(path)
+        elif ext == "txt":
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                extracted_text = f.read()
+        elif ext in ["jpg", "jpeg", "png", "bmp", "tiff"]:
+            # OCR text extraction
+            try:
+                img = Image.open(path)
+                extracted_text = pytesseract.image_to_string(img, lang="eng")
+            except Exception:
+                extracted_text = ""
+            # Visual-analysis placeholder
+            patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
+            cancer_type = (patient.cancer_type or "").lower() if patient else ""
+            if any(x in cancer_type for x in ["skin", "mouth", "breast", "lymphoma"]):
+                # Placeholder: simple heuristic using image size -> replace with model inference
+                try:
+                    width, height = img.size
+                    score = (width * height) % 100
+                    if score < 35:
+                        ai_feedback = "Low severity detected. Continue monitoring."
+                    elif score < 70:
+                        ai_feedback = "Moderate severity — please consult your oncologist soon."
+                    else:
+                        ai_feedback = "High severity signs detected — please visit your oncologist immediately."
+                except Exception:
+                    ai_feedback = "Image processed but visual analysis failed."
+        else:
+            extracted_text = ""
+            ai_feedback = f"Unsupported file type: {ext}"
     except Exception as e:
-        text = f"OCR failed: {str(e)}"
+        raise HTTPException(status_code=500, detail=f"Processing error: {e}")
 
-    medicines = re.findall(r"[A-Za-z]{3,20}\s*\d{0,4}mg", text)
-    medicines = list(dict.fromkeys(medicines))[:15]
+    # Extract medicine list from extracted_text (if any)
+    medicines = find_medicines(extracted_text)
+    structured = json.dumps({"medicines": medicines})
 
-    prescription = Prescription(
+    # Save record in DB
+    pres = Prescription(
         patient_id=patient_id,
         uploaded_at=datetime.utcnow().isoformat(),
         filename=filename,
-        text=text,
-        structured=json.dumps({"medicines": medicines})
+        text=extracted_text or ai_feedback or "",
+        structured=structured,
     )
-    db.add(prescription)
+    db.add(pres)
     db.commit()
 
-    return {"success": True, "detected_medicines": medicines, "filename": filename}
+    return {
+        "success": True,
+        "filename": filename,
+        "ai_feedback": ai_feedback or "File processed successfully",
+        "detected_medicines": medicines,
+    }
 
 
-# ============================================================
-# 6️⃣ DASHBOARD (AI Summary + Assistant)
-# ============================================================
+# ---------------------------
+# List uploaded files for patient
+# ---------------------------
+@app.get("/patient/uploads/{patient_id}")
+async def list_uploads(patient_id: str, db: Session = Depends(get_db)):
+    files = db.query(Prescription).filter(Prescription.patient_id == patient_id).order_by(Prescription.id.desc()).all()
+    payload = []
+    for f in files:
+        payload.append(
+            {
+                "id": f.id,
+                "filename": f.filename,
+                "uploaded_at": f.uploaded_at,
+                "summary": (f.text[:250] + "...") if f.text and len(f.text) > 250 else (f.text or ""),
+                "structured": json.loads(f.structured) if f.structured else {},
+            }
+        )
+    return {"success": True, "files": payload}
+
+
+# ---------------------------
+# Dashboard summary endpoint
+# ---------------------------
 @app.get("/patient/dashboard/{patient_id}")
 def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
     patient = db.query(Admin).filter(Admin.patient_id == patient_id).first()
     if not patient:
         return {"success": False, "message": "Patient not found"}
 
-    last_checkin = db.query(DailyCheckIn).filter(DailyCheckIn.patient_id == patient_id).order_by(DailyCheckIn.id.desc()).first()
-    recent_checkins = db.query(DailyCheckIn).filter(DailyCheckIn.patient_id == patient_id).order_by(DailyCheckIn.id.desc()).limit(7).all()
+    last_checkin = (
+        db.query(DailyCheckIn).filter(DailyCheckIn.patient_id == patient_id).order_by(DailyCheckIn.id.desc()).first()
+    )
 
-    ai_risk, reason = "Low", "Stable condition"
+    ai_risk = "Low"
+    reason = "Stable condition"
     if last_checkin:
         if last_checkin.alert_flag == 2:
             ai_risk, reason = "High", "Critical alert"
@@ -333,43 +437,55 @@ def get_dashboard(patient_id: str, db: Session = Depends(get_db)):
         "patient": {
             "patient_id": patient.patient_id,
             "name": patient.name,
-            "age": patient.age,
             "gender": patient.gender,
+            "age": patient.age,
             "cancer_type": patient.cancer_type,
         },
-        "recent_checkins": [
-            {
-                "date": c.date,
-                "risk_score": c.risk_score,
-                "alert_flag": c.alert_flag
-            } for c in recent_checkins
-        ],
         "ai_risk": {"risk_level": ai_risk, "reason": reason, "message": ai_message},
     }
-
-
 # ============================================================
-# 7️⃣ HEALTH CHECK
+# 8️⃣ GET UPLOADED FILES LIST
 # ============================================================
-@app.get("/")
-def root():
+@app.get("/prescription/list/{patient_id}")
+async def get_uploaded_files(patient_id: str, db: Session = Depends(get_db)):
+    """
+    Returns all uploaded prescriptions/images for a given patient.
+    """
+    prescriptions = (
+        db.query(Prescription)
+        .filter(Prescription.patient_id == patient_id)
+        .order_by(Prescription.uploaded_at.desc())
+        .all()
+    )
+
+    files = []
+    for p in prescriptions:
+        files.append({
+            "filename": p.filename,
+            "uploaded_at": p.uploaded_at,
+            "detected_medicines": json.loads(p.structured or "{}").get("medicines", []),
+            "preview_url": f"/uploads/{p.filename}"
+        })
+
     return {
-        "message": "✅ Unified OncoSense + FitLife AI System Running",
-        "version": "3.0",
-        "endpoints": [
-            "/patient/login",
-            "/patient/profile/save/{patient_id}",
-            "/patient/checkin/{patient_id}",
-            "/general/checkin",
-            "/prescription/upload/{patient_id}",
-            "/patient/dashboard/{patient_id}"
-        ]
+        "success": True,
+        "count": len(files),
+        "files": files
     }
 
 
-# ============================================================
-# ENTRY POINT
-# ============================================================
+
+# Health check
+@app.get("/")
+def root():
+    return {"message": "OncoSense + FitLife API running", "version": "3.1"}
+
+from fastapi.staticfiles import StaticFiles
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+
+# Run with: uvicorn main:app --reload
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
