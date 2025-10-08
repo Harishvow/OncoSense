@@ -1,106 +1,33 @@
-from sqlalchemy import create_engine, Column, Integer, String, Text, LargeBinary, Float
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from datetime import datetime
+# ============================================================
+# database.py — OncoSense (SQLAlchemy 2.x compatible, safe import)
+# ============================================================
 
-DATABASE_URL = "sqlite:///./hospital.db"
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import sessionmaker, DeclarativeBase
+
+# --------------------------------------------
+# 1️⃣ Base Class (New in SQLAlchemy 2.0)
+# --------------------------------------------
+class Base(DeclarativeBase):
+    pass
+
+
+# --------------------------------------------
+# 2️⃣ Database Engine (SQLite)
+# --------------------------------------------
+DATABASE_URL = "sqlite:///./database.db"
+
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+else:
+    engine = create_engine(DATABASE_URL)
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
 
 
-class Admin(Base):
-    __tablename__ = "admins"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(String, unique=True, index=True)
-    name = Column(String)
-    gender = Column(String)
-    age = Column(Integer)
-    cancer_type = Column(String)
-    cancer_stage = Column(String)
-    speciality = Column(String)
-
-
-class PatientProfile(Base):
-    __tablename__ = "patient_profiles"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(String, unique=True, index=True)
-    previous_surgeries = Column(String)
-    other_conditions = Column(String)
-    current_medications = Column(String)
-    allergies = Column(String)
-    family_cancer_history = Column(String)
-    smoking = Column(String)
-    alcohol = Column(String)
-    exercise = Column(String)
-    diet = Column(String)
-    sleep_quality = Column(String)
-    profile_completed = Column(Integer, default=0)
-
-
-class DailyCheckIn(Base):
-    __tablename__ = "daily_checkins"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(String, index=True)
-    date = Column(String)
-    pain_level = Column(Integer)
-    fatigue_level = Column(Integer)
-    appetite = Column(String)
-    sleep_hours = Column(Integer)
-    exercise_done = Column(String)
-    headache_level = Column(Integer, default=0)
-    vision_issue = Column(String, default="no")
-    dizziness = Column(String, default="no")
-    risk_score = Column(Integer, default=0)
-    alert_flag = Column(Integer, default=0)
-
-    # 🧠 Added for AI 7-day high-risk tracking
-    consecutive_high_days = Column(Integer, default=0)
-
-
-class Alert(Base):
-    __tablename__ = "alerts"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(String, index=True)
-    risk_level = Column(String)
-    reason = Column(String)
-    status = Column(String)
-    created_at = Column(String, default=lambda: datetime.utcnow().isoformat())
-
-
-class Prescription(Base):
-    __tablename__ = "prescriptions"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(String, index=True)
-    uploaded_at = Column(String)
-    filename = Column(String)
-    text = Column(Text)
-    structured = Column(Text)
-class GeneralPatient(Base):
-    __tablename__ = "general_patients"
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String)
-    age = Column(Integer)
-    gender = Column(String)
-    contact = Column(String)
-
-class GeneralCheckIn(Base):
-    __tablename__ = "general_checkins"
-    id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(Integer, index=True)
-    sleep_hours = Column(Float)
-    steps_count = Column(Integer)
-    active_minutes = Column(Integer)
-    calories = Column(Float)
-    water_intake = Column(Float)
-    risk_score = Column(Float)
-    risk_label = Column(String)
-
-
-
-Base.metadata.create_all(bind=engine)
-
-
+# --------------------------------------------
+# 3️⃣ Dependency for FastAPI Routes
+# --------------------------------------------
 def get_db():
     db = SessionLocal()
     try:
@@ -109,25 +36,49 @@ def get_db():
         db.close()
 
 
-def insert_default_data():
-    """Insert sample patients for testing"""
-    db = SessionLocal()
-    patients = [
-        Admin(patient_id="P001", name="John Doe", gender="Male", age=45,
-              cancer_type="Lung Cancer", cancer_stage="Stage 2", speciality="Oncology"),
-        Admin(patient_id="P002", name="Mary Smith", gender="Female", age=52,
-              cancer_type="Breast Cancer", cancer_stage="Stage 1", speciality="Oncology"),
-        Admin(patient_id="P003", name="David Lee", gender="Male", age=38,
-              cancer_type="Brain Tumor", cancer_stage="Stage 3", speciality="Neurosurgery"),
-    ]
+# --------------------------------------------
+# 4️⃣ Auto Schema Migration (Missing Columns)
+# --------------------------------------------
+def auto_add_missing_columns():
+    """
+    Detects if any new columns were added to models.py
+    and adds them to existing SQLite tables automatically.
+    Works with SQLAlchemy 2.x.
+    """
+    import models  # ✅ Safe import here
+    insp = inspect(engine)
 
-    for patient in patients:
-        existing = db.query(Admin).filter(Admin.patient_id == patient.patient_id).first()
-        if not existing:
-            db.add(patient)
+    with engine.connect() as conn:
+        for model_class in Base.registry.mappers:
+            model = model_class.class_
+            if not hasattr(model, "__tablename__"):
+                continue
 
-    db.commit()
-    db.close()
+            table_name = model.__tablename__
+            model_columns = {col.name for col in model.__table__.columns}
+
+            try:
+                existing_cols = {col["name"] for col in insp.get_columns(table_name)}
+            except Exception:
+                existing_cols = set()
+
+            missing = model_columns - existing_cols
+            for col_name in missing:
+                col_obj = model.__table__.columns[col_name]
+                col_type = str(col_obj.type)
+                alter_sql = f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
+                try:
+                    conn.execute(text(alter_sql))
+                    print(f"🟢 Added missing column '{col_name}' → {table_name}")
+                except Exception as e:
+                    print(f"⚠️ Skipped adding {col_name} ({table_name}): {e}")
 
 
-insert_default_data()
+# --------------------------------------------
+# 5️⃣ Initialize DB (Lazy Import to Avoid Circular Import)
+# --------------------------------------------
+def init_db():
+    import models  # lazy import to register models
+    Base.metadata.create_all(bind=engine)
+    auto_add_missing_columns()
+    print("✅ Database initialized & schema verified.")
